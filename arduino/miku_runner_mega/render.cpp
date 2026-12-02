@@ -6,6 +6,7 @@
 #include "config.h"
 #include "render.h"
 #include "sprites.h"
+#include "sound.h"
 
 static MCUFRIEND_kbv tft;
 
@@ -143,6 +144,8 @@ void renderFrame(const Game& g) {
   for (auto& b : prevObs) eraseBox(b);
   for (auto& b : prevDash) eraseBox(b);
 
+  soundTick();
+
   // 2) земля: бегущие чёрточки
   for (uint8_t i = 0; i < 10; i++) {
     int16_t x = (int16_t)(((i * 53 + 17) * 7 - (int32_t)(g.dist * UNIT_PX)) % (SCREEN_W + 40));
@@ -173,11 +176,14 @@ void renderFrame(const Game& g) {
     }
   }
 
+  soundTick();
+
   // 4) Miku
   const Sprite* s = (g.state == ST_OVER) ? &spr_idle : (!g.onGround) ? &spr_jump : SPR_RUN[(g.runFrame() / 2) & 3];
   int16_t px = U(PLAYER_X), py = U(g.py) - s->h;
   blit(*s, px, py);
   prevPlayer = {px, py, (int16_t)s->w, (int16_t)s->h, true};
+  soundTick();
 
   hud(g);
 }

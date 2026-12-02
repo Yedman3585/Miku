@@ -1,6 +1,8 @@
 // =====================================================================
 //  Miku Runner — самостоятельная версия для Arduino Mega 2560
-//  Экран: шилд 3.2" TFT 480x320 (MCUFRIEND_kbv). Две кнопки + динамик.
+//  Экран: шилд 3.2" TFT 480x320 (MCUFRIEND_kbv).
+//  Управление: левая кнопка — прыжок / старт, правая — присесть.
+//  Звук: два пассивных бузера (мелодия + бас/эффекты).
 //
 //  Библиотеки (Инструменты -> Управлять библиотеками):
 //    "MCUFRIEND_kbv"  (и "Adafruit GFX Library")
@@ -27,6 +29,19 @@ static uint16_t loadHi() {
   return v == 0xFFFF ? 0 : v;
 }
 
+// Антидребезг: состояние принимаем, только если оно держится >= 12 мс
+struct Button {
+  uint8_t pin; bool stable, raw; uint32_t since;
+  bool read(uint32_t ms) {
+    bool r = digitalRead(pin) == LOW;
+    if (r != raw) { raw = r; since = ms; }
+    if (ms - since >= 12) stable = raw;
+    return stable;
+  }
+};
+static Button btnJump = {PIN_BTN_JUMP, false, false, 0};
+static Button btnDuck = {PIN_BTN_DUCK, false, false, 0};
+
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_BTN_JUMP, INPUT_PULLUP);
@@ -36,6 +51,7 @@ void setup() {
   renderInit();
   game.begin(loadHi());
   renderSplash();
+  soundState(ST_SPLASH);
   lastMicros = micros();
 }
 
@@ -45,8 +61,9 @@ void loop() {
   lastMicros = now;
   if (dt > 0.05f) dt = 0.05f;
 
-  bool jumpHeld = digitalRead(PIN_BTN_JUMP) == LOW;
-  bool duckHeld = digitalRead(PIN_BTN_DUCK) == LOW;
+  uint32_t ms = millis();
+  bool jumpHeld = btnJump.read(ms);
+  bool duckHeld = btnDuck.read(ms);
   bool jumpPressed = jumpHeld && !prevJump;
   prevJump = jumpHeld;
 
@@ -54,17 +71,21 @@ void loop() {
   game.update(dt, jumpPressed, jumpHeld, duckHeld);
 
   if (before != game.state) {
-    if (game.state == ST_PLAY) { renderResetScene(); }
-    if (game.state == ST_SPLASH) { renderSplash(); }
+    if (game.state == ST_PLAY) renderResetScene();
+    if (game.state == ST_SPLASH) renderSplash();
     if (game.state == ST_OVER) {
       EEPROM.put(EEPROM_HI_ADDR, game.hi);          // рекорд сохраняем при проигрыше
       renderFrame(game);
       renderGameOverBox(game);
     }
+    soundState(game.state);
   }
-  if (game.state == ST_PLAY) renderFrame(game);
+  if (game.state == ST_PLAY) {
+    soundSetSpeed(game.speed);
+    renderFrame(game);                               // внутри дёргает soundTick()
+  }
 
   soundEvents(game.events);
   game.events = 0;
-  soundUpdate();
+  soundTick();
 }
