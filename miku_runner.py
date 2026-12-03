@@ -8,6 +8,7 @@ Miku бежит и прыгает через лук. Управление — д
     python miku_runner.py --port COM5      # указать порт вручную (на Mac: /dev/cu.usbserial-...)
     python miku_runner.py --no-serial      # без Arduino, только клавиатура
     python miku_runner.py --baud 115200    # если на Arduino ещё старая прошивка
+    python miku_runner.py --mega --port COM8   # играть на ПК, а картинка идёт на экран Arduino Mega (arduino/miku_runner_mega)
 
 Управление:
     прыжок:  кнопка джойстика / джойстик вверх / Пробел / ↑ / W   (держи дольше — прыгнешь выше)
@@ -23,6 +24,7 @@ import json
 import math
 import os
 import random
+import struct
 import threading
 import time
 
@@ -39,7 +41,8 @@ except ImportError:  # pyserial не установлен — играем с к
     serial = None
 
 # ============================ НАСТРОЙКИ ============================
-BAUD = 500000             # должно совпадать со скетчем Arduino (miku_runner_oled.ino)
+BAUD = 500000             # должно совпадать со скетчем Arduino (miku_runner_oled.ino / miku_runner_mega.ino)
+MEGA_HZ = 30              # сколько раз в секунду слать состояние игры на Mega (режим --mega)
 OLED_FPS = 30             # максимум кадров/с на OLED (реально ограничит скорость порта и экрана)
 FLIP_OLED = False         # True, если картинка на OLED вверх ногами
 FLIP_JOY_Y = False        # True, если "вверх" на джойстике работает как "вниз"
@@ -202,6 +205,9 @@ class ArduinoLink:
 
     def __init__(self, port=None, baud=BAUD):
         self.port_arg, self.baud = port, baud
+        self.opened_at = 0.0
+        self._stop = False
+        self.is_mega = False        # Mega сама сообщает о себе строкой MEGA — флаг --mega не обязателен
         self.port = None
         self.ser = None
         self.status = "поиск Arduino..."
@@ -233,10 +239,11 @@ class ArduinoLink:
             pass
         self.ser = None
         self.have_joy = False
+        self.is_mega = False
         self.status = why
 
     def _run(self):
-        while True:
+        while not self._stop:
             if self.ser is None:
                 port = self._find_port()
                 if not port:
@@ -244,7 +251,8 @@ class ArduinoLink:
                     time.sleep(2)
                     continue
                 try:
-                    self.ser = serial.Serial(port, self.baud, timeout=0.1)
+                    self.ser = serial.Serial(port, self.baud, timeout=0.1, write_timeout=0.2)
+                    self.opened_at = time.time()
                 except Exception as e:
                     self.status = f"{port}: не открывается ({e})"
                     self.ser = None
@@ -263,6 +271,12 @@ class ArduinoLink:
             if line:
                 self._parse(line)
 
+    def close(self):
+        """Отпустить COM-порт при выходе, чтобы следующий запуск не получил «Отказано в доступе»."""
+        self._stop = True
+        time.sleep(0.25)            # поток чтения проснётся (таймаут чтения 0.1 с) и выйдет
+        self._close("закрыто")
+
     def _parse(self, line):
         s = line.decode("ascii", "ignore").strip()
         if not s:
@@ -279,6 +293,10 @@ class ArduinoLink:
                 self.have_joy = True
                 if "ждём" in self.status:
                     self.status = f"{self.port}: подключено"
+        elif s == "MEGA":
+            self.is_mega = True
+            if "ждём" in self.status:
+                self.status = f"{self.port}: подключено"
         elif s in ("R", "F"):
             if s == "R":
                 self.status = f"{self.port}: подключено"
@@ -287,6 +305,18 @@ class ArduinoLink:
     def joystick(self):
         with self._lock:
             return self._joy
+
+    def send_state(self, data):
+        """Режим --mega: просто шлём пакет (Mega после открытия порта перезагружается ~2.5 с)."""
+        ser = self.ser
+        if ser is None or time.time() - self.opened_at < 2.5:
+            return False
+        try:
+            ser.write(data)
+        except Exception:
+            return False
+        self.frames_sent += 1
+        return True
 
     def try_send_frame(self, data):
         ser = self.ser
@@ -305,6 +335,30 @@ class ArduinoLink:
         self._sent_at = now
         self.frames_sent += 1
         return True
+
+
+# ============================ ПАКЕТ ДЛЯ ARDUINO MEGA ============================
+def pack_mega(g, events):
+    """Состояние игры -> 33 байта: A5 5A | 30 байт данных | XOR. Mega рисует сцену своими спрайтами
+    (картинку целиком по USB не передать: 480x320 — это 300 КБ на кадр). Формат: arduino/miku_runner_mega/link.h"""
+    state = {"gate": 0, "splash": 0, "play": 1, "over": 2}[g.state]
+    flags = (1 if g.on_ground else 0) | (2 if g.ducking else 0) | (4 if g.flash > 0 else 0)
+    body = struct.pack("<BBBBHHHI", state, flags, events & 7, int(min(255, g.speed)),
+                       g.score & 0xFFFF, g.hi & 0xFFFF, max(0, int(round((GROUND - g.py) * 8))),
+                       int(g.dist * 4) & 0xFFFFFFFF)
+    for i in range(4):
+        if i < len(g.obs):
+            o = g.obs[i]
+            if o.kind == "fly":
+                body += struct.pack("<BhB", 3 | (1 << 4), int(round(o.x * 8)), int(round(GROUND - o.top)))
+            else:
+                body += struct.pack("<BhB", (2 if o.size == "l" else 1) | (o.n << 4), int(round(o.x * 8)), 0)
+        else:
+            body += b"\x00\x00\x00\x00"
+    chk = 0
+    for b in body:
+        chk ^= b
+    return b"\xA5\x5A" + body + bytes([chk])
 
 
 # ============================ ВВОД ============================
@@ -1109,6 +1163,8 @@ def main():
     ap = argparse.ArgumentParser(description="Miku Runner")
     ap.add_argument("--port", help="порт Arduino, например COM5 или /dev/cu.usbserial-1410")
     ap.add_argument("--no-serial", action="store_true", help="играть без Arduino")
+    ap.add_argument("--mega", action="store_true",
+                    help="картинка и звуки идут на Arduino Mega с TFT-шилдом (скетч miku_runner_mega), а не на OLED")
     ap.add_argument("--baud", type=int, default=BAUD)
     ap.add_argument("--oled-fps", type=float, default=OLED_FPS)
     ap.add_argument("--flip-y", action="store_true", help="поменять местами вверх/вниз на джойстике")
@@ -1148,6 +1204,13 @@ def main():
     view = PCView(spr, video)
     snd = Sounds()
     snd.intro_on()
+    ev_acc = [0]                       # события (прыжок/удар/звонок), накопленные с последней отправки на Mega
+    _play = snd.play
+
+    def _tap(name, *a, **k):
+        ev_acc[0] |= {"jump": 1, "hit": 2, "ding": 4}.get(name, 0)
+        return _play(name, *a, **k)
+    snd.play = _tap
     game = Game(snd)
     inp = Input(link)
     cv = Canvas()
@@ -1190,7 +1253,13 @@ def main():
 
         # --- на OLED ---
         now = time.time()
-        if link and now - last_oled >= 1.0 / OLED_FPS:
+        mega = bool(args.mega or (link and link.is_mega))   # Mega сама сообщает о себе, флаг --mega не обязателен
+        if link and mega:
+            if now - last_oled >= 1.0 / MEGA_HZ and link.send_state(pack_mega(game, ev_acc[0])):
+                ev_acc[0] = 0
+                last_oled = now
+                fps_n += 1
+        elif link and now - last_oled >= 1.0 / OLED_FPS:
             if link.try_send_frame(pack_ssd1306(cv.px)):
                 last_oled = now
                 fps_n += 1
@@ -1212,7 +1281,7 @@ def main():
             status = link.status
             if inp.raw:
                 status += f"   X={inp.raw[0]} Y={inp.raw[1]} кнопка={inp.raw[2]}"
-            status += f"   OLED {oled_fps:.1f} fps"
+            status += f"   {'TFT Mega' if mega else 'OLED'} {oled_fps:.1f} fps"
         else:
             status = "без Arduino: Пробел/↑ — прыжок, ↓ — пригнуться, TAB — OLED, M — звук, F — экран"
         screen.blit(font.render(status, True, (170, 170, 190)), (10, WIN_H + 6))
@@ -1228,6 +1297,8 @@ def main():
             print(f"бот: счёт {game.score}, рекорд {game.hi}, состояние {game.state}")
             running = False
 
+    if link:
+        link.close()
     pygame.quit()
 
 
